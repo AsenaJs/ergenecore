@@ -65,6 +65,27 @@ describe('Static serve path joining', () => {
     fs.rmSync(base, { recursive: true, force: true });
   });
 
+  it('refuses to start a static route that has no root directory', async () => {
+    const rootless = new Ergenecore(mockLogger);
+
+    const boot = async () => {
+      rootless.registerRoute({
+        method: HttpMethod.GET,
+        path: '/rootless/*',
+        middlewares: [],
+        handler: async (ctx) => ctx.send({ fallthrough: true }),
+        staticServe: {},
+      });
+      await rootless.start(10000 + Math.floor(Math.random() * 22000));
+    };
+
+    try {
+      await expect(boot()).rejects.toThrow("Static route '/rootless/*' needs a root directory");
+    } finally {
+      await rootless.stop();
+    }
+  });
+
   it('serves plain nested paths', async () => {
     const top = await fetch(url('/files/a.txt'));
     const nested = await fetch(url('/files/sub/b.txt'));

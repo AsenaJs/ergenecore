@@ -1301,15 +1301,20 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
       ? route.middlewares || []
       : [...this.getGlobalMiddlewaresForPath(route.path), ...(route.middlewares || [])];
     // Resolved root for static file serving, computed once at startup instead of per request
-    const resolvedStaticRoot = route.staticServe ? path.resolve(route.staticServe.root) : '';
+    const staticRoot = route.staticServe?.root;
+
+    if (route.staticServe && typeof staticRoot !== 'string') {
+      throw new TypeError(`Static route '${route.path}' needs a root directory`);
+    }
+
+    const resolvedStaticRoot = typeof staticRoot === 'string' ? path.resolve(staticRoot) : '';
     // The containment test below is a prefix comparison, so it needs the separator baked in.
     // `path.resolve` only ever leaves a trailing separator when the root *is* the filesystem
     // root, where appending another would produce `//` and reject every path.
     const resolvedStaticRootPrefix = resolvedStaticRoot.endsWith(path.sep)
       ? resolvedStaticRoot
       : `${resolvedStaticRoot}${path.sep}`;
-    const joinsVerbatim =
-      path.sep === '/' && typeof route.staticServe?.root === 'string' && path.isAbsolute(route.staticServe.root);
+    const joinsVerbatim = path.sep === '/' && typeof staticRoot === 'string' && path.isAbsolute(staticRoot);
     const hasParams = route.path.includes(':');
     const ContextClass = (route.contextClass ?? ErgenecoreContextWrapper) as typeof ErgenecoreContextWrapper;
 
@@ -1729,7 +1734,7 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
     const resolvedFilePath =
       joinsVerbatim && isNormalizedRelativePath(rewrittenPath)
         ? resolvedRootPrefix + (rewrittenPath.charCodeAt(0) === 47 ? rewrittenPath.slice(1) : rewrittenPath)
-        : resolveStaticPath(staticServe.root, rewrittenPath);
+        : resolveStaticPath(resolvedRoot, rewrittenPath);
 
     // Check if resolved file path is within root directory. The separator is what makes this a
     // containment test rather than a string-prefix one: without it a root of `/srv/assets`
@@ -1750,7 +1755,12 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
     return this.serveResolvedStaticFile(req, context, staticServe, pathname, rewrittenPath, resolvedFilePath, stats);
   }
 
-  private statFileResponse(filePath: string, stats: Stats, extra: StaticServeExtras, req: Request): Response {
+  private statFileResponse(
+    filePath: string,
+    stats: Stats,
+    extra: StaticServeExtras | undefined,
+    req: Request,
+  ): Response {
     if (!extra) {
       return this.staticFileReader.respond(filePath, stats, !req.headers.has('range'));
     }
@@ -1771,9 +1781,9 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
     stats: Stats | undefined,
   ): Promise<Response | null> {
     if (stats !== undefined) {
-      await staticServe.onFound.handler(rewrittenPath, context);
+      await staticServe.onFound?.handler(rewrittenPath, context);
 
-      if (staticServe.onFound.override) {
+      if (staticServe.onFound?.override) {
         return null;
       }
 
@@ -1835,7 +1845,7 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
     });
   }
 
-  private withStaticExtras(headers: Headers, filePath: string, extras: StaticServeExtras): Headers {
+  private withStaticExtras(headers: Headers, filePath: string, extras: StaticServeExtras | undefined): Headers {
     if (extras) {
       const customHeaders = this.buildStaticFileHeaders(filePath, extras);
 
