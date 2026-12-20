@@ -769,7 +769,7 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
     // `context.res.status` to attribute both the span and the request metrics. Without this every
     // 404 was recorded with no `http.response.status_code` at all, which is exactly the traffic
     // (bots, probes, typo'd paths) an operator most wants to count.
-    context.res.status = response.status;
+    context.setStatus(response.status);
 
     return response;
   }
@@ -981,7 +981,7 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
       const result = await downstream;
 
       if (result instanceof Response) {
-        context.res.status = result.status;
+        context.setStatus(result.status);
       }
     };
 
