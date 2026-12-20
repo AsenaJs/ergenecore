@@ -59,6 +59,8 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
 }
 
 const JSON_INIT: ResponseInit = { headers: JSON_HEADERS };
+const NOT_FOUND_INIT: ResponseInit = { status: 404, headers: JSON_HEADERS };
+const INTERNAL_SERVER_ERROR_INIT: ResponseInit = { status: 500, headers: JSON_HEADERS };
 
 function toHandlerResponse(response: unknown): Response {
   if (response instanceof Response) {
@@ -658,45 +660,17 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
       }
     }
 
-    // Catch-all handler for unmatched routes (including OPTIONS preflight)
-    // Runs global middlewares so CORS and other cross-cutting concerns work for all requests
-    const unmatched = this.traced(async (req: Request): Promise<Response> => {
-      const context = new ErgenecoreContextWrapper(req, this.server);
-      const requestPath = new URL(req.url).pathname;
-
-      // Wrapped like every other request path. Without this a global middleware throwing on an
-      // unmatched route - an auth middleware raising HttpException(401), or getBody() rejecting a
-      // malformed payload - escaped the handler entirely: onError never saw it, nothing was
-      // logged, and the caller got Bun's own 500 page instead of the adapter's envelope.
-      try {
-        // Filter and run applicable global middlewares
-        const applicableMiddlewares = this.globalMiddlewares
-          .filter(({ config }) => shouldApplyMiddleware(requestPath, config))
-          .map(({ middleware }) => middleware);
-
-        if (applicableMiddlewares.length > 0) {
-          // The 404 is produced as the chain's *terminal step*, the same way a matched route runs
-          // its handler. Producing it after the chain had already unwound meant a global
-          // middleware's post-`next()` code observed the request before any status existed -
-          // `@asenajs/asena-otel` reads `context.res.status` there, so every unmatched route was
-          // recorded with no `http.response.status_code`.
-          const result = await this.executeMiddlewares(context, applicableMiddlewares, 0, () =>
-            this.respondToUnmatched(context, requestPath, req.method),
-          );
-
-          if (result instanceof Response) return context.applyMiddlewareHeaders(result);
-
-          if (result === false) {
-            return context.applyMiddlewareHeaders(new Response('Forbidden', { status: 403 }));
-          }
+    const unmatched = this.traced((req: Request): Response | Promise<Response> => {
+      if (this.globalMiddlewares.length === 0 && !this.notFoundHandler) {
+        this.stepAdapterDefault();
+        if (this.logErrors !== false) {
+          this.logUnmatched(requestPathname(req.url), req.method);
         }
 
-        // Reached when no global middleware applies, or when one short-circuited without calling
-        // next(). The application's onNotFound, or the default 404.
-        return context.applyMiddlewareHeaders(await this.respondToUnmatched(context, requestPath, req.method));
-      } catch (error) {
-        return context.applyMiddlewareHeaders(await this.respondToError(error, context));
+        return new Response(NOT_FOUND, NOT_FOUND_INIT);
       }
+
+      return this.handleUnmatched(req);
     });
 
     const userCatchAll = routes['/*'];
@@ -760,6 +734,33 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
    *
    * Deliberately NOT routed to `onError` - that hook is for errors the application threw.
    */
+  private async handleUnmatched(req: Request): Promise<Response> {
+    const context = new ErgenecoreContextWrapper(req, this.server);
+    const requestPath = requestPathname(req.url);
+
+    try {
+      if (this.globalMiddlewares.length > 0) {
+        const applicableMiddlewares = this.getGlobalMiddlewaresForPath(requestPath);
+
+        if (applicableMiddlewares.length > 0) {
+          const result = await this.executeMiddlewares(context, applicableMiddlewares, 0, () =>
+            this.respondToUnmatched(context, requestPath, req.method),
+          );
+
+          if (result instanceof Response) return context.applyMiddlewareHeaders(result);
+
+          if (result === false) {
+            return context.applyMiddlewareHeaders(new Response('Forbidden', { status: 403 }));
+          }
+        }
+      }
+
+      return context.applyMiddlewareHeaders(await this.respondToUnmatched(context, requestPath, req.method));
+    } catch (error) {
+      return context.applyMiddlewareHeaders(await this.respondToError(error, context));
+    }
+  }
+
   private async respondToUnmatched(context: Context, path: string, method: string): Promise<Response> {
     const response = await this.resolveUnmatchedResponse(context, path, method);
 
@@ -790,10 +791,7 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
     this.stepAdapterDefault();
     this.logUnmatched(path, method);
 
-    return new Response(NOT_FOUND, {
-      status: 404,
-      headers: STATIC_JSON_HEADERS,
-    });
+    return new Response(NOT_FOUND, NOT_FOUND_INIT);
   }
 
   /**
@@ -834,7 +832,7 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
 
     const meta = {
       message: error instanceof Error ? error.message : describeThrown(error),
-      path: new URL(context.req.url).pathname,
+      path: requestPathname(context.req.url),
       method: context.req.method,
       status,
       ...(isServerError && error instanceof Error ? { stack: error.stack } : {}),
@@ -921,18 +919,11 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
       // failure the brand exists to prevent.
       return new Response(INTERNAL_SERVER_ERROR, {
         status: error.status,
-        headers: STATIC_JSON_HEADERS,
+        headers: JSON_HEADERS,
       });
     }
 
-    // Never echo the thrown message. An unhandled 500 is by definition something the application
-    // did not anticipate, and its message routinely carries a connection string, a file path or a
-    // driver's raw complaint. The message is not lost - `logHandledError` above wrote it with a
-    // stack. An application that wants to say more declares `onError`.
-    return new Response(INTERNAL_SERVER_ERROR, {
-      status: 500,
-      headers: STATIC_JSON_HEADERS,
-    });
+    return new Response(INTERNAL_SERVER_ERROR, INTERNAL_SERVER_ERROR_INIT);
   }
 
   /**
@@ -1371,7 +1362,7 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
 
       try {
         const chain = globalsByRequestPath
-          ? [...this.getGlobalMiddlewaresForPath(new URL(req.url).pathname), ...middlewares]
+          ? [...this.getGlobalMiddlewaresForPath(requestPathname(req.url)), ...middlewares]
           : middlewares;
         const result =
           chain.length > 0
