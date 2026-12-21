@@ -22,6 +22,7 @@ interface OpenStaticFile {
   etag: string;
   lastModified: string;
   headers: Headers | undefined;
+  responseInit: ResponseInit | undefined;
 }
 
 export interface StaticFileRead {
@@ -115,10 +116,13 @@ export class StaticFileReader {
 
     this.refresh(entry, stats);
 
-    const headers = (entry.headers ??= defaultStaticHeaders(entry.type, entry.etag, entry.lastModified));
+    const init = (entry.responseInit ??= {
+      status: 200,
+      headers: (entry.headers ??= defaultStaticHeaders(entry.type, entry.etag, entry.lastModified)),
+    });
     const bytes = withBody ? this.readBytes(filePath, entry, stats.size) : undefined;
 
-    return new Response(bytes ?? Bun.file(filePath), { status: 200, headers });
+    return new Response(bytes ?? Bun.file(filePath), init);
   }
 
   private refresh(entry: OpenStaticFile, stats: Stats): void {
@@ -136,6 +140,7 @@ export class StaticFileReader {
     entry.size = stats.size;
     entry.etag = `W/"${stats.size}-${lastModifiedMs}"`;
     entry.headers = undefined;
+    entry.responseInit = undefined;
   }
 
   public release(filePath: string): void {
@@ -159,7 +164,7 @@ export class StaticFileReader {
       return undefined;
     }
 
-    const bytes: Uint8Array<ArrayBuffer> = Buffer.allocUnsafeSlow(size);
+    const bytes = new Uint8Array(size);
 
     try {
       return readSync(entry.fd, bytes, 0, size, 0) === size ? bytes : undefined;
@@ -233,6 +238,7 @@ export class StaticFileReader {
       etag: '',
       lastModified: '',
       headers: undefined,
+      responseInit: undefined,
     };
 
     this.files.set(filePath, entry);

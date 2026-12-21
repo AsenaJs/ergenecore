@@ -1320,6 +1320,79 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
     const customContextClass = route.contextClass as typeof ErgenecoreContextWrapper | undefined;
     const singleMiddleware = !globalsByRequestPath && middlewares.length === 1 ? middlewares[0] : undefined;
 
+    if (
+      route.staticServe &&
+      !customContextClass &&
+      !globalsByRequestPath &&
+      middlewares.length === 0 &&
+      !validateContract &&
+      validationSteps.length === 0 &&
+      !route.staticServe.onFound
+    ) {
+      const staticServe = route.staticServe;
+
+      return (req: Request): Response | Promise<Response> => {
+        try {
+          const pathname = requestPathname(req.url);
+          let requestPath: string;
+
+          try {
+            requestPath = pathname.includes('%') ? decodeURIComponent(pathname) : pathname;
+          } catch {
+            throw new HttpException(400, { error: 'Bad Request' });
+          }
+
+          const rewrittenPath = staticServe.rewriteRequestPath
+            ? staticServe.rewriteRequestPath(requestPath)
+            : requestPath;
+          const resolvedFilePath =
+            joinsVerbatim && isNormalizedRelativePath(rewrittenPath)
+              ? resolvedStaticRootPrefix + (rewrittenPath.charCodeAt(0) === 47 ? rewrittenPath.slice(1) : rewrittenPath)
+              : resolveStaticPath(resolvedStaticRoot, rewrittenPath);
+
+          if (resolvedFilePath !== resolvedStaticRoot && !resolvedFilePath.startsWith(resolvedStaticRootPrefix)) {
+            this.logger.warn(`Path traversal attempt detected: ${requestPath} -> ${resolvedFilePath}`);
+            return new Response('Forbidden', FORBIDDEN_INIT);
+          }
+
+          const stats = regularFileStats(resolvedFilePath);
+
+          if (stats !== undefined) {
+            return this.statFileResponse(resolvedFilePath, stats, staticServe.extra, req);
+          }
+
+          const context = new ErgenecoreContextWrapper(req, this.server, routePath);
+
+          if (hasParams && (req as Request & { params?: Record<string, string> }).params) {
+            context.setRouteParams((req as Request & { params: Record<string, string> }).params);
+          }
+
+          return this.serveResolvedStaticFile(
+            req,
+            context,
+            staticServe,
+            pathname,
+            rewrittenPath,
+            resolvedFilePath,
+            undefined,
+          )
+            .then((response) => response ?? this.runRouteHandler(route, context))
+            .then(
+              (response) => context.applyMiddlewareHeaders(response),
+              (error: unknown) => this.failRoute(context, error),
+            );
+        } catch (error) {
+          const context = new ErgenecoreContextWrapper(req, this.server, routePath);
+
+          if (hasParams && (req as Request & { params?: Record<string, string> }).params) {
+            context.setRouteParams((req as Request & { params: Record<string, string> }).params);
+          }
+
+          return this.failRoute(context, error);
+        }
+      };
+    }
+
     const serveRoute = (req: Request, context: Context): Response | Promise<Response> => {
       if (route.staticServe) {
         const staticResponse = this.serveStaticFile(
