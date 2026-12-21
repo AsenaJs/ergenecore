@@ -61,6 +61,8 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
 const JSON_INIT: ResponseInit = { headers: JSON_HEADERS };
 const NOT_FOUND_INIT: ResponseInit = { status: 404, headers: JSON_HEADERS };
 const INTERNAL_SERVER_ERROR_INIT: ResponseInit = { status: 500, headers: JSON_HEADERS };
+const FORBIDDEN_INIT: ResponseInit = { status: 403 };
+const RESOLVED_VOID: Promise<void> = Promise.resolve();
 
 function toHandlerResponse(response: unknown): Response {
   if (response instanceof Response) {
@@ -1175,24 +1177,27 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
    * @returns Bun-compatible fast path handler
    */
   private createFastPathHandler(route: ErgenecoreRouteParams) {
-    // Deliberately one closure. There used to be a second, picked here by `if (!this.errorHandler)`
-    // - and once both were routed through `respondToError` the two bodies were identical. It was
-    // also the only place the adapter read `errorHandler` at *build* time rather than per request,
-    // so a handler registered after start() would have selected the wrong closure.
     const settle = (pending: PromiseLike<unknown>, context: Context): Promise<Response> =>
-      Promise.resolve(pending).then(toHandlerResponse, (error: unknown) => this.respondToError(error, context));
+      (pending instanceof Promise ? pending : Promise.resolve(pending)).then(toHandlerResponse, (error: unknown) =>
+        this.respondToError(error, context),
+      );
 
-    const hasParams = route.path.includes(':');
-    const ContextClass = (route.contextClass ?? ErgenecoreContextWrapper) as typeof ErgenecoreContextWrapper;
+    const routePath = route.path;
+    const routeHandler = route.handler;
+    const hasParams = routePath.includes(':');
+    const customContextClass = route.contextClass as typeof ErgenecoreContextWrapper | undefined;
 
-    // Not `async`: a synchronous handler's Response goes back to Bun without a promise.
     return (req: Request): Response | Promise<Response> => {
       let context: Context;
 
-      try {
-        context = new ContextClass(req, this.server, route.path);
-      } catch (error) {
-        return this.respondToError(error, new ErgenecoreContextWrapper(req, this.server, route.path));
+      if (customContextClass) {
+        try {
+          context = new customContextClass(req, this.server, routePath);
+        } catch (error) {
+          return this.respondToError(error, new ErgenecoreContextWrapper(req, this.server, routePath));
+        }
+      } else {
+        context = new ErgenecoreContextWrapper(req, this.server, routePath);
       }
 
       try {
@@ -1202,13 +1207,17 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
           context.setRouteParams(req.params);
         }
 
-        const result: unknown = route.handler(context);
+        const result: unknown = routeHandler(context);
+
+        if (result instanceof Response) {
+          return result;
+        }
 
         if (isThenable(result)) {
           return settle(result, context);
         }
 
-        return toHandlerResponse(result);
+        return new Response(JSON.stringify(result), JSON_INIT);
       } catch (error) {
         return this.respondToError(error, context);
       }
@@ -1306,8 +1315,10 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
       ? resolvedStaticRoot
       : `${resolvedStaticRoot}${path.sep}`;
     const joinsVerbatim = path.sep === '/' && typeof staticRoot === 'string' && path.isAbsolute(staticRoot);
-    const hasParams = route.path.includes(':');
-    const ContextClass = (route.contextClass ?? ErgenecoreContextWrapper) as typeof ErgenecoreContextWrapper;
+    const routePath = route.path;
+    const hasParams = routePath.includes(':');
+    const customContextClass = route.contextClass as typeof ErgenecoreContextWrapper | undefined;
+    const singleMiddleware = !globalsByRequestPath && middlewares.length === 1 ? middlewares[0] : undefined;
 
     const serveRoute = (req: Request, context: Context): Response | Promise<Response> => {
       if (route.staticServe) {
@@ -1347,13 +1358,16 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
     return (req: Request): Response | Promise<Response> => {
       let context: Context;
 
-      try {
-        context = new ContextClass(req, this.server, route.path);
-      } catch (error) {
-        return this.respondToError(error, new ErgenecoreContextWrapper(req, this.server, route.path));
+      if (customContextClass) {
+        try {
+          context = new customContextClass(req, this.server, routePath);
+        } catch (error) {
+          return this.respondToError(error, new ErgenecoreContextWrapper(req, this.server, routePath));
+        }
+      } else {
+        context = new ErgenecoreContextWrapper(req, this.server, routePath);
       }
 
-      // Inject Bun's native route params
       // @ts-expect-error - Bun adds params to Request
       if (hasParams && req.params) {
         // @ts-expect-error - Bun adds params to Request
@@ -1361,6 +1375,10 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
       }
 
       try {
+        if (singleMiddleware) {
+          return this.runSingleMiddleware(singleMiddleware, runRoute, req, context);
+        }
+
         const chain = globalsByRequestPath
           ? [...this.getGlobalMiddlewaresForPath(requestPathname(req.url)), ...middlewares]
           : middlewares;
@@ -1368,6 +1386,10 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
           chain.length > 0
             ? this.executeMiddlewares(context, chain, 0, () => this.runRouteInChain(runRoute, req, context))
             : runRoute(req, context);
+
+        if (result instanceof Response) {
+          return context.applyMiddlewareHeaders(result);
+        }
 
         if (isThenable(result)) {
           return this.settleRoute(context, result);
@@ -1378,6 +1400,78 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
         return this.failRoute(context, error);
       }
     };
+  }
+
+  private runSingleMiddleware(
+    mw: BaseMiddleware<Context>,
+    runRoute: (req: Request, context: Context) => Response | Promise<Response>,
+    req: Request,
+    context: Context,
+  ): Response | Promise<Response> {
+    let downstream: Response | Promise<Response> | undefined;
+
+    const runTerminal = (): Response | Promise<Response> => {
+      try {
+        const result = runRoute(req, context);
+
+        return isThenable(result)
+          ? (result instanceof Promise ? result : Promise.resolve(result)).catch((error) =>
+              this.respondToError(error, context),
+            )
+          : result;
+      } catch (error) {
+        return this.respondToError(error, context);
+      }
+    };
+
+    const next = (): Promise<void> => {
+      if (downstream === undefined) {
+        downstream = runTerminal();
+      }
+
+      if (isThenable(downstream)) {
+        return downstream.then((resolved) => {
+          downstream = resolved;
+          context.setStatus(resolved.status);
+        });
+      }
+
+      context.setStatus(downstream.status);
+
+      return RESOLVED_VOID;
+    };
+
+    const finish = (result: unknown): Response | Promise<Response> => {
+      if (result instanceof Response) {
+        return context.applyMiddlewareHeaders(result);
+      }
+
+      if (result === false) {
+        return context.applyMiddlewareHeaders(new Response('Forbidden', FORBIDDEN_INIT));
+      }
+
+      if (downstream !== undefined) {
+        return isThenable(downstream)
+          ? downstream.then((resolved) => context.applyMiddlewareHeaders(resolved))
+          : context.applyMiddlewareHeaders(downstream);
+      }
+
+      const terminal = runTerminal();
+
+      return isThenable(terminal)
+        ? terminal.then((resolved) => context.applyMiddlewareHeaders(resolved))
+        : context.applyMiddlewareHeaders(terminal);
+    };
+
+    const result: unknown = mw.handle(context, next);
+
+    if (isThenable(result)) {
+      return (result instanceof Promise ? result : Promise.resolve(result)).then(finish, (error) =>
+        this.failRoute(context, error),
+      );
+    }
+
+    return finish(result);
   }
 
   private async runRouteInChain(
@@ -1395,11 +1489,15 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
   private runRouteHandler(route: ErgenecoreRouteParams, context: Context): Response | Promise<Response> {
     const response: unknown = route.handler(context);
 
-    if (isThenable(response)) {
-      return Promise.resolve(response).then(toHandlerResponse);
+    if (response instanceof Response) {
+      return response;
     }
 
-    return toHandlerResponse(response);
+    if (isThenable(response)) {
+      return (response instanceof Promise ? response : Promise.resolve(response)).then(toHandlerResponse);
+    }
+
+    return new Response(JSON.stringify(response), JSON_INIT);
   }
 
   private async settleRoute(context: Context, pending: PromiseLike<Response | boolean>): Promise<Response> {
