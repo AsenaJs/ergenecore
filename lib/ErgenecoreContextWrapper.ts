@@ -109,9 +109,7 @@ export class ErgenecoreContextWrapper<I extends InputMap = Record<never, never>>
       case 'headers':
         return this.headers;
       case 'params':
-        return Object.fromEntries(
-          [...this.values].filter(([key]) => key.startsWith('param:')).map(([key, value]) => [key.slice(6), value]),
-        );
+        return this.getParamsRecord();
     }
   }
 
@@ -149,6 +147,10 @@ export class ErgenecoreContextWrapper<I extends InputMap = Record<never, never>>
     headers: Map<string, string>;
     status?: number;
   };
+
+  declare private _resEscaped?: boolean;
+
+  declare private _headersMerged?: Response;
 
   declare private _server?: Server<never>;
 
@@ -233,13 +235,7 @@ export class ErgenecoreContextWrapper<I extends InputMap = Record<never, never>>
     return this.request;
   }
 
-  /**
-   * Get mock Response object (lazy-initialized)
-   *
-   * Provides a Response-like interface for middlewares to set headers.
-   * Only created when accessed, maintaining zero overhead for simple handlers.
-   */
-  public get res(): any {
+  private ensureMockResponse(): { headers: Map<string, string>; status?: number } {
     if (!this._mockResponse) {
       this._mockResponse = {
         headers: new Map<string, string>(),
@@ -251,6 +247,27 @@ export class ErgenecoreContextWrapper<I extends InputMap = Record<never, never>>
     }
 
     return this._mockResponse;
+  }
+
+  /** @internal */
+  public setStatus(status: number): void {
+    if (this._mockResponse) {
+      this._mockResponse.status = status;
+    } else {
+      this._status = status;
+    }
+  }
+
+  /**
+   * Get mock Response object (lazy-initialized)
+   *
+   * Provides a Response-like interface for middlewares to set headers.
+   * Only created when accessed, maintaining zero overhead for simple handlers.
+   */
+  public get res(): any {
+    this._resEscaped = true;
+
+    return this.ensureMockResponse();
   }
 
   /**
@@ -373,6 +390,22 @@ export class ErgenecoreContextWrapper<I extends InputMap = Record<never, never>>
    * Get URL parameter by name
    * Parameters are stored in the values map by the router
    */
+  public getParamsRecord(): Record<string, string> {
+    if (!this._values) {
+      return this._params ? { ...this._params } : {};
+    }
+
+    const params: Record<string, string> = {};
+
+    for (const [key, value] of this._values) {
+      if (key.startsWith('param:')) {
+        params[key.slice(6)] = value;
+      }
+    }
+
+    return params;
+  }
+
   public getParam(name: string): string {
     if (this._values || !this._params) {
       return this.values.get(`param:${name}`) || '';
@@ -430,9 +463,9 @@ export class ErgenecoreContextWrapper<I extends InputMap = Record<never, never>>
 
         try {
           const text = UTF8_DECODER.decode(buffer);
+          const first = text.length > 0 ? text.charCodeAt(0) : 0;
 
-          // Empty body is valid - return empty object
-          parsed = !text || text.trim() === '' ? {} : JSON.parse(text);
+          parsed = first > 32 && first < 127 ? JSON.parse(text) : !text || text.trim() === '' ? {} : JSON.parse(text);
         } catch (error) {
           throw invalidJsonBody(error);
         }
@@ -521,6 +554,10 @@ export class ErgenecoreContextWrapper<I extends InputMap = Record<never, never>>
   public getAllQueries(): Record<string, string | string[]> {
     const result: Record<string, string | string[]> = {};
 
+    if (!this._searchParams && this.rawQuery() === undefined) {
+      return result;
+    }
+
     for (const [key, value] of this.searchParams.entries()) {
       if (key in result) {
         const existing = result[key];
@@ -566,7 +603,8 @@ export class ErgenecoreContextWrapper<I extends InputMap = Record<never, never>>
    * @param value - Header value
    */
   public setResponseHeader(key: string, value: string): void {
-    this.res.headers.set(key.toLowerCase(), value);
+    this._headersMerged = undefined;
+    this.ensureMockResponse().headers.set(key.toLowerCase(), value);
   }
 
   /**
@@ -580,11 +618,12 @@ export class ErgenecoreContextWrapper<I extends InputMap = Record<never, never>>
    * @param value - Header value to append
    */
   public appendResponseHeader(key: string, value: string): void {
-    // Header names are case-insensitive on the wire but the staging Map is not
     const name = key.toLowerCase();
-    const existing = this.res.headers.get(name);
+    const headers = this.ensureMockResponse().headers;
+    const existing = headers.get(name);
 
-    this.res.headers.set(name, existing ? `${existing}, ${value}` : value);
+    this._headersMerged = undefined;
+    headers.set(name, existing ? `${existing}, ${value}` : value);
   }
 
   /**
@@ -598,6 +637,10 @@ export class ErgenecoreContextWrapper<I extends InputMap = Record<never, never>>
    */
   public applyMiddlewareHeaders(response: Response): Response {
     if (!this._mockResponse || this._mockResponse.headers.size === 0) {
+      return response;
+    }
+
+    if (!this._resEscaped && this._headersMerged === response) {
       return response;
     }
 
@@ -616,48 +659,78 @@ export class ErgenecoreContextWrapper<I extends InputMap = Record<never, never>>
    * Automatically merges headers set by middlewares via setResponseHeader()
    */
   public send(data: string | any, statusOrOptions?: SendOptions | number): Response {
-    if (
-      (statusOrOptions === undefined || typeof statusOrOptions === 'number') &&
-      (!this._mockResponse || this._mockResponse.headers.size === 0)
-    ) {
+    if (statusOrOptions === undefined || typeof statusOrOptions === 'number') {
       const status = statusOrOptions ?? 200;
 
-      if (this._mockResponse) {
-        this._mockResponse.status = status;
-      } else {
-        this._status = status;
-      }
+      this.setStatus(status);
 
-      if (status === 200) {
-        if (typeof data === 'string') {
-          return new Response(data);
+      const staged = this._mockResponse?.headers;
+
+      if (!staged || staged.size === 0) {
+        if (status === 200) {
+          if (typeof data === 'string') {
+            return new Response(data);
+          }
+
+          return new Response(JSON.stringify(data), JSON_INIT);
         }
 
-        return new Response(JSON.stringify(data), JSON_INIT);
+        if (typeof data === 'string') {
+          return new Response(data, { status });
+        }
+
+        return new Response(JSON.stringify(data), { status, headers: JSON_HEADERS });
       }
 
       if (typeof data === 'string') {
-        return new Response(data, { status });
+        const headers: Record<string, string> = {};
+
+        staged.forEach((value, key) => {
+          headers[key] = value;
+        });
+
+        const response = new Response(data, { status, headers });
+
+        this._headersMerged = response;
+
+        return response;
       }
 
-      return new Response(JSON.stringify(data), { status, headers: JSON_HEADERS });
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+
+      staged.forEach((value, key) => {
+        headers[key] = value;
+      });
+
+      const response = new Response(JSON.stringify(data), { status, headers });
+
+      this._headersMerged = response;
+
+      return response;
     }
 
-    const { headers = {}, status = 200 } =
-      typeof statusOrOptions === 'number' ? { status: statusOrOptions } : statusOrOptions || {};
+    const { headers = {}, status = 200 } = statusOrOptions || {};
 
-    this.res.status = status;
+    this.setStatus(status);
 
     const mergedHeaders = this.mergeHeaders(headers);
 
     if (typeof data === 'string') {
-      return new Response(data, { status, headers: mergedHeaders });
+      const response = new Response(data, { status, headers: mergedHeaders });
+
+      this._headersMerged = response;
+
+      return response;
     }
 
-    return new Response(JSON.stringify(data), {
+    const response = new Response(JSON.stringify(data), {
       status,
       headers: { 'Content-Type': 'application/json', ...mergedHeaders },
     });
+
+    this._headersMerged = response;
+
+    return response;
   }
 
   /**

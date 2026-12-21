@@ -59,6 +59,10 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
 }
 
 const JSON_INIT: ResponseInit = { headers: JSON_HEADERS };
+const NOT_FOUND_INIT: ResponseInit = { status: 404, headers: JSON_HEADERS };
+const INTERNAL_SERVER_ERROR_INIT: ResponseInit = { status: 500, headers: JSON_HEADERS };
+const FORBIDDEN_INIT: ResponseInit = { status: 403 };
+const RESOLVED_VOID: Promise<void> = Promise.resolve();
 
 function toHandlerResponse(response: unknown): Response {
   if (response instanceof Response) {
@@ -658,45 +662,17 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
       }
     }
 
-    // Catch-all handler for unmatched routes (including OPTIONS preflight)
-    // Runs global middlewares so CORS and other cross-cutting concerns work for all requests
-    const unmatched = this.traced(async (req: Request): Promise<Response> => {
-      const context = new ErgenecoreContextWrapper(req, this.server);
-      const requestPath = new URL(req.url).pathname;
-
-      // Wrapped like every other request path. Without this a global middleware throwing on an
-      // unmatched route - an auth middleware raising HttpException(401), or getBody() rejecting a
-      // malformed payload - escaped the handler entirely: onError never saw it, nothing was
-      // logged, and the caller got Bun's own 500 page instead of the adapter's envelope.
-      try {
-        // Filter and run applicable global middlewares
-        const applicableMiddlewares = this.globalMiddlewares
-          .filter(({ config }) => shouldApplyMiddleware(requestPath, config))
-          .map(({ middleware }) => middleware);
-
-        if (applicableMiddlewares.length > 0) {
-          // The 404 is produced as the chain's *terminal step*, the same way a matched route runs
-          // its handler. Producing it after the chain had already unwound meant a global
-          // middleware's post-`next()` code observed the request before any status existed -
-          // `@asenajs/asena-otel` reads `context.res.status` there, so every unmatched route was
-          // recorded with no `http.response.status_code`.
-          const result = await this.executeMiddlewares(context, applicableMiddlewares, 0, () =>
-            this.respondToUnmatched(context, requestPath, req.method),
-          );
-
-          if (result instanceof Response) return context.applyMiddlewareHeaders(result);
-
-          if (result === false) {
-            return context.applyMiddlewareHeaders(new Response('Forbidden', { status: 403 }));
-          }
+    const unmatched = this.traced((req: Request): Response | Promise<Response> => {
+      if (this.globalMiddlewares.length === 0 && !this.notFoundHandler) {
+        this.stepAdapterDefault();
+        if (this.logErrors !== false) {
+          this.logUnmatched(requestPathname(req.url), req.method);
         }
 
-        // Reached when no global middleware applies, or when one short-circuited without calling
-        // next(). The application's onNotFound, or the default 404.
-        return context.applyMiddlewareHeaders(await this.respondToUnmatched(context, requestPath, req.method));
-      } catch (error) {
-        return context.applyMiddlewareHeaders(await this.respondToError(error, context));
+        return new Response(NOT_FOUND, NOT_FOUND_INIT);
       }
+
+      return this.handleUnmatched(req);
     });
 
     const userCatchAll = routes['/*'];
@@ -760,6 +736,33 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
    *
    * Deliberately NOT routed to `onError` - that hook is for errors the application threw.
    */
+  private async handleUnmatched(req: Request): Promise<Response> {
+    const context = new ErgenecoreContextWrapper(req, this.server);
+    const requestPath = requestPathname(req.url);
+
+    try {
+      if (this.globalMiddlewares.length > 0) {
+        const applicableMiddlewares = this.getGlobalMiddlewaresForPath(requestPath);
+
+        if (applicableMiddlewares.length > 0) {
+          const result = await this.executeMiddlewares(context, applicableMiddlewares, 0, () =>
+            this.respondToUnmatched(context, requestPath, req.method),
+          );
+
+          if (result instanceof Response) return context.applyMiddlewareHeaders(result);
+
+          if (result === false) {
+            return context.applyMiddlewareHeaders(new Response('Forbidden', { status: 403 }));
+          }
+        }
+      }
+
+      return context.applyMiddlewareHeaders(await this.respondToUnmatched(context, requestPath, req.method));
+    } catch (error) {
+      return context.applyMiddlewareHeaders(await this.respondToError(error, context));
+    }
+  }
+
   private async respondToUnmatched(context: Context, path: string, method: string): Promise<Response> {
     const response = await this.resolveUnmatchedResponse(context, path, method);
 
@@ -768,7 +771,7 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
     // `context.res.status` to attribute both the span and the request metrics. Without this every
     // 404 was recorded with no `http.response.status_code` at all, which is exactly the traffic
     // (bots, probes, typo'd paths) an operator most wants to count.
-    context.res.status = response.status;
+    context.setStatus(response.status);
 
     return response;
   }
@@ -790,10 +793,7 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
     this.stepAdapterDefault();
     this.logUnmatched(path, method);
 
-    return new Response(NOT_FOUND, {
-      status: 404,
-      headers: STATIC_JSON_HEADERS,
-    });
+    return new Response(NOT_FOUND, NOT_FOUND_INIT);
   }
 
   /**
@@ -834,7 +834,7 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
 
     const meta = {
       message: error instanceof Error ? error.message : describeThrown(error),
-      path: new URL(context.req.url).pathname,
+      path: requestPathname(context.req.url),
       method: context.req.method,
       status,
       ...(isServerError && error instanceof Error ? { stack: error.stack } : {}),
@@ -921,18 +921,11 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
       // failure the brand exists to prevent.
       return new Response(INTERNAL_SERVER_ERROR, {
         status: error.status,
-        headers: STATIC_JSON_HEADERS,
+        headers: JSON_HEADERS,
       });
     }
 
-    // Never echo the thrown message. An unhandled 500 is by definition something the application
-    // did not anticipate, and its message routinely carries a connection string, a file path or a
-    // driver's raw complaint. The message is not lost - `logHandledError` above wrote it with a
-    // stack. An application that wants to say more declares `onError`.
-    return new Response(INTERNAL_SERVER_ERROR, {
-      status: 500,
-      headers: STATIC_JSON_HEADERS,
-    });
+    return new Response(INTERNAL_SERVER_ERROR, INTERNAL_SERVER_ERROR_INIT);
   }
 
   /**
@@ -990,7 +983,7 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
       const result = await downstream;
 
       if (result instanceof Response) {
-        context.res.status = result.status;
+        context.setStatus(result.status);
       }
     };
 
@@ -1184,24 +1177,27 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
    * @returns Bun-compatible fast path handler
    */
   private createFastPathHandler(route: ErgenecoreRouteParams) {
-    // Deliberately one closure. There used to be a second, picked here by `if (!this.errorHandler)`
-    // - and once both were routed through `respondToError` the two bodies were identical. It was
-    // also the only place the adapter read `errorHandler` at *build* time rather than per request,
-    // so a handler registered after start() would have selected the wrong closure.
     const settle = (pending: PromiseLike<unknown>, context: Context): Promise<Response> =>
-      Promise.resolve(pending).then(toHandlerResponse, (error: unknown) => this.respondToError(error, context));
+      (pending instanceof Promise ? pending : Promise.resolve(pending)).then(toHandlerResponse, (error: unknown) =>
+        this.respondToError(error, context),
+      );
 
-    const hasParams = route.path.includes(':');
-    const ContextClass = (route.contextClass ?? ErgenecoreContextWrapper) as typeof ErgenecoreContextWrapper;
+    const routePath = route.path;
+    const routeHandler = route.handler;
+    const hasParams = routePath.includes(':');
+    const customContextClass = route.contextClass as typeof ErgenecoreContextWrapper | undefined;
 
-    // Not `async`: a synchronous handler's Response goes back to Bun without a promise.
     return (req: Request): Response | Promise<Response> => {
       let context: Context;
 
-      try {
-        context = new ContextClass(req, this.server, route.path);
-      } catch (error) {
-        return this.respondToError(error, new ErgenecoreContextWrapper(req, this.server, route.path));
+      if (customContextClass) {
+        try {
+          context = new customContextClass(req, this.server, routePath);
+        } catch (error) {
+          return this.respondToError(error, new ErgenecoreContextWrapper(req, this.server, routePath));
+        }
+      } else {
+        context = new ErgenecoreContextWrapper(req, this.server, routePath);
       }
 
       try {
@@ -1211,13 +1207,17 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
           context.setRouteParams(req.params);
         }
 
-        const result: unknown = route.handler(context);
+        const result: unknown = routeHandler(context);
+
+        if (result instanceof Response) {
+          return result;
+        }
 
         if (isThenable(result)) {
           return settle(result, context);
         }
 
-        return toHandlerResponse(result);
+        return new Response(JSON.stringify(result), JSON_INIT);
       } catch (error) {
         return this.respondToError(error, context);
       }
@@ -1315,8 +1315,83 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
       ? resolvedStaticRoot
       : `${resolvedStaticRoot}${path.sep}`;
     const joinsVerbatim = path.sep === '/' && typeof staticRoot === 'string' && path.isAbsolute(staticRoot);
-    const hasParams = route.path.includes(':');
-    const ContextClass = (route.contextClass ?? ErgenecoreContextWrapper) as typeof ErgenecoreContextWrapper;
+    const routePath = route.path;
+    const hasParams = routePath.includes(':');
+    const customContextClass = route.contextClass as typeof ErgenecoreContextWrapper | undefined;
+    const singleMiddleware = !globalsByRequestPath && middlewares.length === 1 ? middlewares[0] : undefined;
+
+    if (
+      route.staticServe &&
+      !customContextClass &&
+      !globalsByRequestPath &&
+      middlewares.length === 0 &&
+      !validateContract &&
+      validationSteps.length === 0 &&
+      !route.staticServe.onFound
+    ) {
+      const staticServe = route.staticServe;
+
+      return (req: Request): Response | Promise<Response> => {
+        try {
+          const pathname = requestPathname(req.url);
+          let requestPath: string;
+
+          try {
+            requestPath = pathname.includes('%') ? decodeURIComponent(pathname) : pathname;
+          } catch {
+            throw new HttpException(400, { error: 'Bad Request' });
+          }
+
+          const rewrittenPath = staticServe.rewriteRequestPath
+            ? staticServe.rewriteRequestPath(requestPath)
+            : requestPath;
+          const resolvedFilePath =
+            joinsVerbatim && isNormalizedRelativePath(rewrittenPath)
+              ? resolvedStaticRootPrefix + (rewrittenPath.charCodeAt(0) === 47 ? rewrittenPath.slice(1) : rewrittenPath)
+              : resolveStaticPath(resolvedStaticRoot, rewrittenPath);
+
+          if (resolvedFilePath !== resolvedStaticRoot && !resolvedFilePath.startsWith(resolvedStaticRootPrefix)) {
+            this.logger.warn(`Path traversal attempt detected: ${requestPath} -> ${resolvedFilePath}`);
+            return new Response('Forbidden', FORBIDDEN_INIT);
+          }
+
+          const stats = regularFileStats(resolvedFilePath);
+
+          if (stats !== undefined) {
+            return this.statFileResponse(resolvedFilePath, stats, staticServe.extra, req);
+          }
+
+          const context = new ErgenecoreContextWrapper(req, this.server, routePath);
+
+          if (hasParams && (req as Request & { params?: Record<string, string> }).params) {
+            context.setRouteParams((req as Request & { params: Record<string, string> }).params);
+          }
+
+          return this.serveResolvedStaticFile(
+            req,
+            context,
+            staticServe,
+            pathname,
+            rewrittenPath,
+            resolvedFilePath,
+            undefined,
+          )
+            .then((response) => response ?? this.runRouteHandler(route, context))
+            .then(
+              (response) => context.applyMiddlewareHeaders(response),
+              (error: unknown) => this.failRoute(context, error),
+            );
+        } catch (error) {
+          const context = new ErgenecoreContextWrapper(req, this.server, routePath);
+
+          if (hasParams && (req as Request & { params?: Record<string, string> }).params) {
+            context.setRouteParams((req as Request & { params: Record<string, string> }).params);
+          }
+
+          return this.failRoute(context, error);
+        }
+      };
+    }
 
     const serveRoute = (req: Request, context: Context): Response | Promise<Response> => {
       if (route.staticServe) {
@@ -1339,30 +1414,78 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
       return this.runRouteHandler(route, context);
     };
 
-    const runRoute =
-      validateContract || validationSteps.length > 0
-        ? async (req: Request, context: Context): Promise<Response> => {
-            if (validateContract) await validateContract(context);
-            if (validationSteps.length > 0) {
-              const validationResult = await this.validateRequest(context, validationSteps);
+    let runRoute: (req: Request, context: Context) => Response | Promise<Response>;
 
-              if (validationResult) return validationResult;
-            }
+    const singlePrepared =
+      !validateContract && validationSteps.length === 1 && validationSteps[0].cachedResolved
+        ? validationSteps[0].prepared
+        : undefined;
 
-            return serveRoute(req, context);
+    if (validateContract && validationSteps.length === 0) {
+      runRoute = (req: Request, context: Context): Promise<Response> =>
+        validateContract(context).then(() => serveRoute(req, context));
+    } else if (singlePrepared) {
+      const step = validationSteps[0];
+      const { target: key, extract, observed } = step;
+      const { schema, hook } = singlePrepared;
+
+      runRoute = async (req: Request, context: Context): Promise<Response> => {
+        const extracted = extract(context);
+        const data = isThenable(extracted) ? await extracted : extracted;
+        const result = await schema.safeParseAsync(data);
+
+        if (result.success) {
+          if (key === 'json') {
+            context.setValidatedBody(result.data);
+          } else if (key === 'form') {
+            context.setValidatedForm(result.data);
           }
-        : serveRoute;
+
+          return serveRoute(req, context);
+        }
+
+        if (hook) {
+          const hookResponse = await hook(result, context);
+
+          if (hookResponse) return hookResponse;
+        }
+
+        const error = new ValidationError(result.error, key);
+
+        if (observed) {
+          this.producedBy?.set(error, observed);
+        }
+
+        throw error;
+      };
+    } else if (validateContract || validationSteps.length > 0) {
+      runRoute = async (req: Request, context: Context): Promise<Response> => {
+        if (validateContract) await validateContract(context);
+        if (validationSteps.length > 0) {
+          const validationResult = await this.validateRequest(context, validationSteps);
+
+          if (validationResult) return validationResult;
+        }
+
+        return serveRoute(req, context);
+      };
+    } else {
+      runRoute = serveRoute;
+    }
 
     return (req: Request): Response | Promise<Response> => {
       let context: Context;
 
-      try {
-        context = new ContextClass(req, this.server, route.path);
-      } catch (error) {
-        return this.respondToError(error, new ErgenecoreContextWrapper(req, this.server, route.path));
+      if (customContextClass) {
+        try {
+          context = new customContextClass(req, this.server, routePath);
+        } catch (error) {
+          return this.respondToError(error, new ErgenecoreContextWrapper(req, this.server, routePath));
+        }
+      } else {
+        context = new ErgenecoreContextWrapper(req, this.server, routePath);
       }
 
-      // Inject Bun's native route params
       // @ts-expect-error - Bun adds params to Request
       if (hasParams && req.params) {
         // @ts-expect-error - Bun adds params to Request
@@ -1370,13 +1493,31 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
       }
 
       try {
+        if (singleMiddleware) {
+          return this.runSingleMiddleware(singleMiddleware, runRoute, req, context);
+        }
+
         const chain = globalsByRequestPath
-          ? [...this.getGlobalMiddlewaresForPath(new URL(req.url).pathname), ...middlewares]
+          ? [...this.getGlobalMiddlewaresForPath(requestPathname(req.url)), ...middlewares]
           : middlewares;
-        const result =
-          chain.length > 0
-            ? this.executeMiddlewares(context, chain, 0, () => this.runRouteInChain(runRoute, req, context))
-            : runRoute(req, context);
+        if (chain.length === 0) {
+          const result = runRoute(req, context);
+
+          if (result instanceof Response) {
+            return context.applyMiddlewareHeaders(result);
+          }
+
+          return (result instanceof Promise ? result : Promise.resolve(result)).then(
+            (response) => context.applyMiddlewareHeaders(response),
+            (error: unknown) => this.failRoute(context, error),
+          );
+        }
+
+        const result = this.executeMiddlewares(context, chain, 0, () => this.runRouteInChain(runRoute, req, context));
+
+        if (result instanceof Response) {
+          return context.applyMiddlewareHeaders(result);
+        }
 
         if (isThenable(result)) {
           return this.settleRoute(context, result);
@@ -1387,6 +1528,78 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
         return this.failRoute(context, error);
       }
     };
+  }
+
+  private runSingleMiddleware(
+    mw: BaseMiddleware<Context>,
+    runRoute: (req: Request, context: Context) => Response | Promise<Response>,
+    req: Request,
+    context: Context,
+  ): Response | Promise<Response> {
+    let downstream: Response | Promise<Response> | undefined;
+
+    const runTerminal = (): Response | Promise<Response> => {
+      try {
+        const result = runRoute(req, context);
+
+        return isThenable(result)
+          ? (result instanceof Promise ? result : Promise.resolve(result)).catch((error) =>
+              this.respondToError(error, context),
+            )
+          : result;
+      } catch (error) {
+        return this.respondToError(error, context);
+      }
+    };
+
+    const next = (): Promise<void> => {
+      if (downstream === undefined) {
+        downstream = runTerminal();
+      }
+
+      if (isThenable(downstream)) {
+        return downstream.then((resolved) => {
+          downstream = resolved;
+          context.setStatus(resolved.status);
+        });
+      }
+
+      context.setStatus(downstream.status);
+
+      return RESOLVED_VOID;
+    };
+
+    const finish = (result: unknown): Response | Promise<Response> => {
+      if (result instanceof Response) {
+        return context.applyMiddlewareHeaders(result);
+      }
+
+      if (result === false) {
+        return context.applyMiddlewareHeaders(new Response('Forbidden', FORBIDDEN_INIT));
+      }
+
+      if (downstream !== undefined) {
+        return isThenable(downstream)
+          ? downstream.then((resolved) => context.applyMiddlewareHeaders(resolved))
+          : context.applyMiddlewareHeaders(downstream);
+      }
+
+      const terminal = runTerminal();
+
+      return isThenable(terminal)
+        ? terminal.then((resolved) => context.applyMiddlewareHeaders(resolved))
+        : context.applyMiddlewareHeaders(terminal);
+    };
+
+    const result: unknown = mw.handle(context, next);
+
+    if (isThenable(result)) {
+      return (result instanceof Promise ? result : Promise.resolve(result)).then(finish, (error) =>
+        this.failRoute(context, error),
+      );
+    }
+
+    return finish(result);
   }
 
   private async runRouteInChain(
@@ -1404,11 +1617,15 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
   private runRouteHandler(route: ErgenecoreRouteParams, context: Context): Response | Promise<Response> {
     const response: unknown = route.handler(context);
 
-    if (isThenable(response)) {
-      return Promise.resolve(response).then(toHandlerResponse);
+    if (response instanceof Response) {
+      return response;
     }
 
-    return toHandlerResponse(response);
+    if (isThenable(response)) {
+      return (response instanceof Promise ? response : Promise.resolve(response)).then(toHandlerResponse);
+    }
+
+    return new Response(JSON.stringify(response), JSON_INIT);
   }
 
   private async settleRoute(context: Context, pending: PromiseLike<Response | boolean>): Promise<Response> {
@@ -1623,23 +1840,27 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
 
       case 'query': {
         return (context) => {
-          const url = new URL(context.req.url);
+          const url = context.req.url;
+          const queryStart = url.indexOf('?');
+
+          if (queryStart === -1) {
+            return {};
+          }
+
+          const hashStart = url.indexOf('#', queryStart + 1);
+          const query = hashStart === -1 ? url.slice(queryStart + 1) : url.slice(queryStart + 1, hashStart);
           const queryObj: Record<string, string> = {};
-          url.searchParams.forEach((value, key) => {
+
+          new URLSearchParams(query).forEach((value, key) => {
             queryObj[key] = value;
           });
+
           return queryObj;
         };
       }
 
       case 'param': {
-        return (context) => {
-          const params: Record<string, string> = {};
-          for (const [key, value] of (context as any).values.entries()) {
-            if (key.startsWith('param:')) params[key.replace('param:', '')] = value;
-          }
-          return params;
-        };
+        return (context) => context.getParamsRecord();
       }
 
       case 'header': {
