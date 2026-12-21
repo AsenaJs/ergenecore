@@ -1341,19 +1341,64 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
       return this.runRouteHandler(route, context);
     };
 
-    const runRoute =
-      validateContract || validationSteps.length > 0
-        ? async (req: Request, context: Context): Promise<Response> => {
-            if (validateContract) await validateContract(context);
-            if (validationSteps.length > 0) {
-              const validationResult = await this.validateRequest(context, validationSteps);
+    let runRoute: (req: Request, context: Context) => Response | Promise<Response>;
 
-              if (validationResult) return validationResult;
-            }
+    const singlePrepared =
+      !validateContract && validationSteps.length === 1 && validationSteps[0].cachedResolved
+        ? validationSteps[0].prepared
+        : undefined;
 
-            return serveRoute(req, context);
+    if (validateContract && validationSteps.length === 0) {
+      runRoute = (req: Request, context: Context): Promise<Response> =>
+        validateContract(context).then(() => serveRoute(req, context));
+    } else if (singlePrepared) {
+      const step = validationSteps[0];
+      const { target: key, extract, observed } = step;
+      const { schema, hook } = singlePrepared;
+
+      runRoute = async (req: Request, context: Context): Promise<Response> => {
+        const extracted = extract(context);
+        const data = isThenable(extracted) ? await extracted : extracted;
+        const result = await schema.safeParseAsync(data);
+
+        if (result.success) {
+          if (key === 'json') {
+            context.setValidatedBody(result.data);
+          } else if (key === 'form') {
+            context.setValidatedForm(result.data);
           }
-        : serveRoute;
+
+          return serveRoute(req, context);
+        }
+
+        if (hook) {
+          const hookResponse = await hook(result, context);
+
+          if (hookResponse) return hookResponse;
+        }
+
+        const error = new ValidationError(result.error, key);
+
+        if (observed) {
+          this.producedBy?.set(error, observed);
+        }
+
+        throw error;
+      };
+    } else if (validateContract || validationSteps.length > 0) {
+      runRoute = async (req: Request, context: Context): Promise<Response> => {
+        if (validateContract) await validateContract(context);
+        if (validationSteps.length > 0) {
+          const validationResult = await this.validateRequest(context, validationSteps);
+
+          if (validationResult) return validationResult;
+        }
+
+        return serveRoute(req, context);
+      };
+    } else {
+      runRoute = serveRoute;
+    }
 
     return (req: Request): Response | Promise<Response> => {
       let context: Context;
@@ -1382,10 +1427,20 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
         const chain = globalsByRequestPath
           ? [...this.getGlobalMiddlewaresForPath(requestPathname(req.url)), ...middlewares]
           : middlewares;
-        const result =
-          chain.length > 0
-            ? this.executeMiddlewares(context, chain, 0, () => this.runRouteInChain(runRoute, req, context))
-            : runRoute(req, context);
+        if (chain.length === 0) {
+          const result = runRoute(req, context);
+
+          if (result instanceof Response) {
+            return context.applyMiddlewareHeaders(result);
+          }
+
+          return (result instanceof Promise ? result : Promise.resolve(result)).then(
+            (response) => context.applyMiddlewareHeaders(response),
+            (error: unknown) => this.failRoute(context, error),
+          );
+        }
+
+        const result = this.executeMiddlewares(context, chain, 0, () => this.runRouteInChain(runRoute, req, context));
 
         if (result instanceof Response) {
           return context.applyMiddlewareHeaders(result);
@@ -1712,23 +1767,27 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
 
       case 'query': {
         return (context) => {
-          const url = new URL(context.req.url);
+          const url = context.req.url;
+          const queryStart = url.indexOf('?');
+
+          if (queryStart === -1) {
+            return {};
+          }
+
+          const hashStart = url.indexOf('#', queryStart + 1);
+          const query = hashStart === -1 ? url.slice(queryStart + 1) : url.slice(queryStart + 1, hashStart);
           const queryObj: Record<string, string> = {};
-          url.searchParams.forEach((value, key) => {
+
+          new URLSearchParams(query).forEach((value, key) => {
             queryObj[key] = value;
           });
+
           return queryObj;
         };
       }
 
       case 'param': {
-        return (context) => {
-          const params: Record<string, string> = {};
-          for (const [key, value] of (context as any).values.entries()) {
-            if (key.startsWith('param:')) params[key.replace('param:', '')] = value;
-          }
-          return params;
-        };
+        return (context) => context.getParamsRecord();
       }
 
       case 'header': {

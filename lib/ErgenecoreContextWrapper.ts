@@ -109,9 +109,7 @@ export class ErgenecoreContextWrapper<I extends InputMap = Record<never, never>>
       case 'headers':
         return this.headers;
       case 'params':
-        return Object.fromEntries(
-          [...this.values].filter(([key]) => key.startsWith('param:')).map(([key, value]) => [key.slice(6), value]),
-        );
+        return this.getParamsRecord();
     }
   }
 
@@ -392,6 +390,22 @@ export class ErgenecoreContextWrapper<I extends InputMap = Record<never, never>>
    * Get URL parameter by name
    * Parameters are stored in the values map by the router
    */
+  public getParamsRecord(): Record<string, string> {
+    if (!this._values) {
+      return this._params ? { ...this._params } : {};
+    }
+
+    const params: Record<string, string> = {};
+
+    for (const [key, value] of this._values) {
+      if (key.startsWith('param:')) {
+        params[key.slice(6)] = value;
+      }
+    }
+
+    return params;
+  }
+
   public getParam(name: string): string {
     if (this._values || !this._params) {
       return this.values.get(`param:${name}`) || '';
@@ -449,9 +463,9 @@ export class ErgenecoreContextWrapper<I extends InputMap = Record<never, never>>
 
         try {
           const text = UTF8_DECODER.decode(buffer);
+          const first = text.length > 0 ? text.charCodeAt(0) : 0;
 
-          // Empty body is valid - return empty object
-          parsed = !text || text.trim() === '' ? {} : JSON.parse(text);
+          parsed = first > 32 && first < 127 ? JSON.parse(text) : !text || text.trim() === '' ? {} : JSON.parse(text);
         } catch (error) {
           throw invalidJsonBody(error);
         }
@@ -539,6 +553,10 @@ export class ErgenecoreContextWrapper<I extends InputMap = Record<never, never>>
    */
   public getAllQueries(): Record<string, string | string[]> {
     const result: Record<string, string | string[]> = {};
+
+    if (!this._searchParams && this.rawQuery() === undefined) {
+      return result;
+    }
 
     for (const [key, value] of this.searchParams.entries()) {
       if (key in result) {
