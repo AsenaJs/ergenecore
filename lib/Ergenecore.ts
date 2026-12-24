@@ -64,6 +64,8 @@ const INTERNAL_SERVER_ERROR_INIT: ResponseInit = { status: 500, headers: JSON_HE
 const FORBIDDEN_INIT: ResponseInit = { status: 403 };
 const RESOLVED_VOID: Promise<void> = Promise.resolve();
 
+const byControllerName = ([a]: [string, unknown], [b]: [string, unknown]): number => (a < b ? -1 : 1);
+
 function toHandlerResponse(response: unknown): Response {
   if (response instanceof Response) {
     return response;
@@ -2351,7 +2353,7 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
     // 1. First, log HTTP-only controllers (sorted alphabetically)
     const httpOnlyControllers = Array.from(httpGroups.entries())
       .filter(([controllerName]) => !wsGroups.has(controllerName))
-      .sort(([a], [b]) => a.localeCompare(b));
+      .sort(byControllerName);
 
     for (const [controllerName, group] of httpOnlyControllers) {
       lines.push(`  ${blue(controllerName)} ${yellow(`(${group.basePath})`)}`);
@@ -2388,7 +2390,7 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
     // 2. Then, log mixed controllers (HTTP + WebSocket)
     const mixedControllers = Array.from(httpGroups.entries())
       .filter(([controllerName]) => wsGroups.has(controllerName))
-      .sort(([a], [b]) => a.localeCompare(b));
+      .sort(byControllerName);
 
     for (const [controllerName, group] of mixedControllers) {
       // Merge WebSocket routes into this controller
@@ -2431,7 +2433,7 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
     // 3. Finally, log WebSocket-only namespaces
     const wsOnlyNamespaces = Array.from(wsGroups.entries())
       .filter(([controllerName]) => !httpGroups.has(controllerName))
-      .sort(([a], [b]) => a.localeCompare(b));
+      .sort(byControllerName);
 
     for (const [namespaceName, group] of wsOnlyNamespaces) {
       lines.push(`  ${blue(namespaceName)} ${yellow(`(${group.basePath})`)}`);
@@ -2445,7 +2447,7 @@ export class Ergenecore extends AsenaAdapter<Context, ValidationSchemaWithHook |
 
     // 4. Frontend controllers (HTML routes)
     const frontEndGroups = this.groupFrontEndRoutesByController();
-    const sortedFrontEnd = Array.from(frontEndGroups.entries()).sort(([a], [b]) => a.localeCompare(b));
+    const sortedFrontEnd = Array.from(frontEndGroups.entries()).sort(byControllerName);
 
     for (const [controllerName, group] of sortedFrontEnd) {
       lines.push(`  ${blue(controllerName)} ${yellow(`(${group.basePath})`)}`);
